@@ -209,8 +209,7 @@ func (srv *opencodeServer) waitV2Turn(ctx context.Context, sessionID string) err
 		// back to history replay when no terminal event reached the bridge.
 		var status struct{ Data map[string]json.RawMessage }
 		if err := srv.do(ctx, http.MethodGet, "/api/session/active", nil, &status); err != nil {
-			slog.Debug("opencode server: active session check failed after wait", "error", err)
-			return nil
+			return err
 		}
 		if _, active := status.Data[sessionID]; !active {
 			return nil
@@ -223,18 +222,170 @@ func (srv *opencodeServer) waitV2Turn(ctx context.Context, sessionID string) err
 	}
 }
 
-func (srv *opencodeServer) listV2Messages(ctx context.Context, sessionID string, limit int) ([]map[string]any, error) {
-	q := url.Values{"order": {"desc"}}
+// v2BackgroundState follows the parent's persisted message order. A subagent
+// tool result acknowledges the launch, not completion. Only a synthetic result
+// delivered to the parent, followed by another idle record, settles the work.
+// Looking at active sessions would miss the gap between child exit and delivery.
+func v2BackgroundState(messages []map[string]any, floor int64) (pending map[string]struct{}, awaitingParent bool) {
+	pending = make(map[string]struct{})
+	for i := len(messages) - 1; i >= 0; i-- { // history is newest first
+		m := messages[i]
+		if created, ok := messageCreatedMillis(m); !ok || created < floor {
+			continue
+		}
+		switch m["type"] {
+		case "assistant":
+			content, _ := m["content"].([]any)
+			for _, raw := range content {
+				part, _ := raw.(map[string]any)
+				if part["type"] != "tool" || part["name"] != "subagent" {
+					continue
+				}
+				state, _ := part["state"].(map[string]any)
+				metadata, _ := state["metadata"].(map[string]any)
+				if child, _ := metadata["sessionID"].(string); child != "" && metadata["status"] == "running" {
+					pending[child] = struct{}{}
+				}
+			}
+		case "synthetic":
+			metadata, _ := m["metadata"].(map[string]any)
+			child, _ := metadata["childID"].(string)
+			if _, tracked := pending[child]; tracked && metadata["source"] == "subagent" {
+				delete(pending, child)
+				awaitingParent = true
+			}
+		case "idle":
+			awaitingParent = false
+		}
+	}
+	return pending, awaitingParent
+}
+
+// waitV2Background extends the physical /wait to the user's logical turn.
+// Its caller holds the process lease while a child can still wake the parent.
+func (s *serverSession) waitV2Background(ctx context.Context, srv *opencodeServer, sid string, gen int64) error {
+	floor := s.turnMessageFloor.Load()
+	for {
+		if s.closing.Load() || s.abortedTurn.Load() || gen != s.currentTurnGen() || s.inner.resultSent.Load() {
+			return nil
+		}
+		historyCtx, cancel := context.WithTimeout(ctx, streamReadyTimeout)
+		messages, err := srv.v2TurnHistory(historyCtx, sid, floor)
+		cancel()
+		if err != nil {
+			return err
+		}
+		pending, awaitingParent := v2BackgroundState(messages, floor)
+		for child := range pending {
+			s.v2Children.Store(child, gen)
+		}
+		if len(pending) == 0 && !awaitingParent {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
+		if err := srv.waitV2Turn(ctx, sid); err != nil {
+			return err
+		}
+	}
+}
+
+// interruptV2Tree stops the sessions launched by this turn, not other work
+// sharing the server. Interrupting a child itself can wake the parent with a
+// cancellation notification. Interrupt the parent again after it receives those
+// notifications; a second interrupt immediately after stopping the child races
+// with their delivery. The caller bounds the entire cleanup with ctx.
+func (srv *opencodeServer) interruptV2Tree(ctx context.Context, sid string, floor int64) error {
+	if err := srv.abortSession(ctx, sid); err != nil || floor == 0 {
+		return err
+	}
+	stopped := map[string]struct{}{}
+	for {
+		messages, err := srv.v2TurnHistory(ctx, sid, floor)
+		if err != nil {
+			return err
+		}
+		pending, awaitingParent := v2BackgroundState(messages, floor)
+		if len(pending) == 0 {
+			if len(stopped) != 0 || awaitingParent {
+				return srv.abortSession(ctx, sid)
+			}
+			return nil
+		}
+		for child := range pending {
+			if _, seen := stopped[child]; seen {
+				continue
+			}
+			if err := srv.interruptV2Tree(ctx, child, floor); err != nil {
+				return err
+			}
+			stopped[child] = struct{}{}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+func (srv *opencodeServer) v2TurnHistory(ctx context.Context, sid string, floor int64) ([]map[string]any, error) {
+	var messages []map[string]any
+	cursor := ""
+	for {
+		page, next, err := srv.v2HistoryPage(ctx, sid, resyncMessageTail, cursor)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range page {
+			if created, ok := messageCreatedMillis(m); ok && created >= floor {
+				messages = append(messages, m)
+			}
+		}
+		if next == "" || len(page) == 0 {
+			return messages, nil
+		}
+		if created, ok := messageCreatedMillis(page[len(page)-1]); ok && created < floor {
+			return messages, nil
+		}
+		if next == cursor {
+			return nil, errors.New("OpenCode returned a repeated history cursor")
+		}
+		cursor = next
+	}
+}
+
+func (srv *opencodeServer) v2HistoryPage(ctx context.Context, sessionID string, limit int, cursor string) ([]map[string]any, string, error) {
+	q := url.Values{}
+	if cursor == "" {
+		q.Set("order", "desc")
+	} else {
+		q.Set("cursor", cursor)
+	}
 	if limit > 0 {
 		q.Set("limit", strconv.Itoa(limit))
 	}
-	var response struct{ Data []map[string]any }
+	var response struct {
+		Data   []map[string]any
+		Cursor struct{ Next string }
+	}
 	if err := srv.do(ctx, http.MethodGet, v2SessionPath(sessionID)+"/message?"+q.Encode(), nil, &response); err != nil {
+		return nil, "", err
+	}
+	return response.Data, response.Cursor.Next, nil
+}
+
+func (srv *opencodeServer) listV2Messages(ctx context.Context, sessionID string, limit int) ([]map[string]any, error) {
+	messages, _, err := srv.v2HistoryPage(ctx, sessionID, limit, "")
+	if err != nil {
 		return nil, err
 	}
-	out := make([]map[string]any, 0, len(response.Data))
-	for i := len(response.Data) - 1; i >= 0; i-- {
-		m := response.Data[i]
+	out := make([]map[string]any, 0, len(messages))
+	for i := len(messages) - 1; i >= 0; i-- {
+		m := messages[i]
 		id, _ := m["id"].(string)
 		role, _ := m["type"].(string)
 		info := map[string]any{"id": id, "role": role, "time": m["time"]}
@@ -274,6 +425,11 @@ func v2TextPart(messageID string, ordinal any, kind string, text any) map[string
 }
 
 func v2StepPart(messageID, reason string, tokens any) map[string]any {
+	if reason == "stop" {
+		// Each physical execution can stop. Count its tokens now without
+		// letting the run handler finalize the enclosing logical turn.
+		reason = ""
+	}
 	return map[string]any{"id": messageID + ":step", "messageID": messageID, "type": "step-finish", "reason": reason, "tokens": tokens}
 }
 
@@ -318,11 +474,19 @@ func (s *serverSession) handleV2Event(kind string, data map[string]any, created 
 			sid, _ = form["sessionID"].(string)
 		}
 	}
-	if sid == "" || !s.matchesSession(sid) || !s.turnInFlight.Load() || s.inner.resultSent.Load() ||
+	if sid == "" || !s.turnInFlight.Load() || s.inner.resultSent.Load() ||
 		(created != 0 && int64(created) < s.turnMessageFloor.Load()) {
 		return
 	}
 	gen := s.currentTurnGen()
+	if !s.matchesSession(sid) {
+		if childGen, tracked := s.v2Children.Load(sid); tracked && childGen == gen {
+			// Child activity keeps the watchdog alive, but child text and usage
+			// must not be replayed as parts of the parent's assistant message.
+			s.lastSessionEvent.Store(time.Now().UnixNano())
+		}
+		return
+	}
 	s.lastSessionEvent.Store(time.Now().UnixNano())
 	mid, _ := data["assistantMessageID"].(string)
 	switch kind {
@@ -352,6 +516,12 @@ func (s *serverSession) handleV2Event(kind string, data map[string]any, created 
 		id, _ := data["id"].(string)
 		key := mid + ":" + id
 		name, _ := s.v2ToolNames.Load(key)
+		if kind == "session.tool.success" && name == "subagent" {
+			metadata, _ := data["metadata"].(map[string]any)
+			if child, _ := metadata["sessionID"].(string); child != "" && metadata["status"] == "running" {
+				s.v2Children.Store(child, gen)
+			}
+		}
 		if kind != "session.tool.called" {
 			s.v2ToolNames.Delete(key)
 		}
@@ -377,8 +547,6 @@ func (s *serverSession) handleV2Event(kind string, data map[string]any, created 
 		}
 	case "session.compaction.failed", "session.execution.failed":
 		s.finishV2Turn(gen, "failed", data["error"])
-	case "session.execution.succeeded":
-		s.finishV2Turn(gen, "succeeded", nil)
 	case "session.execution.interrupted":
 		s.finishV2Turn(gen, "interrupted", nil)
 	}

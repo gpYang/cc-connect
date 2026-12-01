@@ -960,6 +960,7 @@ const (
 type serverSession struct {
 	v2ToolNames       sync.Map // v2 assistant message + call ID to tool name
 	v2PermissionsSeen sync.Map // v2 permission IDs already delivered or answered
+	v2Children        sync.Map // known background sessions belonging to this turn
 	v2SubmitMu        sync.Mutex
 	closing           atomic.Bool
 	inner             *opencodeSession
@@ -1196,6 +1197,7 @@ func (s *serverSession) Send(prompt string, messageID string, images []core.Imag
 		s.turnMessageFloor.Store(time.Now().UnixMilli())
 		s.v2ToolNames.Clear()
 		s.v2PermissionsSeen.Clear()
+		s.v2Children.Clear()
 	} else {
 		gen = s.joinTurn()
 	}
@@ -1225,23 +1227,13 @@ func (s *serverSession) Send(prompt string, messageID string, images []core.Imag
 	s.innerMu.Unlock()
 
 	done := make(chan error, 1)
-	// V2 recovery may need to read history after the wait request unblocks.
-	// Hold its lease until that recovery completes, even with a short idle TTL.
-	recoveryDone := make(chan struct{})
 	handedOff = true
 	go func() {
-		// The turn owns the server reference until the request returns, which is
-		// when the server-side turn is over. Releasing it here (rather than at
-		// session close) is what keeps an idle conversation from holding a process.
-		defer func() {
-			if srv.v2 {
-				select {
-				case <-recoveryDone:
-				case <-s.inner.ctx.Done():
-				}
-			}
-			releaseTurn()
-		}()
+		// V1 has a blocking request; v2 releases after the caller reconciles
+		// the logical outcome with persisted history.
+		if !srv.v2 {
+			defer releaseTurn()
+		}
 		// The request blocks until the turn completes (the server answers with
 		// the final assistant message). Events arrive over the SSE stream in
 		// parallel; a supplement posted mid-turn additionally extends the turn
@@ -1260,7 +1252,10 @@ func (s *serverSession) Send(prompt string, messageID string, images []core.Imag
 		}
 		send := func(sid string) error {
 			if srv.v2 {
-				return srv.sendV2Message(s.inner.ctx, sid, parts, s.agentName, s.model, s.submitV2Turn)
+				if err := srv.sendV2Message(s.inner.ctx, sid, parts, s.agentName, s.model, s.submitV2Turn); err != nil {
+					return err
+				}
+				return s.waitV2Background(s.inner.ctx, srv, sid, gen)
 			}
 			return srv.sendMessage(s.inner.ctx, sid, parts, s.agentName, s.model)
 		}
@@ -1281,7 +1276,9 @@ func (s *serverSession) Send(prompt string, messageID string, images []core.Imag
 
 	select {
 	case err := <-done:
-		defer close(recoveryDone)
+		if srv.v2 {
+			defer releaseTurn()
+		}
 		if srv.v2 && err != nil && (s.closing.Load() || s.abortedTurn.Load()) {
 			s.finishTurnRequest(gen)
 			return nil
@@ -1311,8 +1308,13 @@ func (s *serverSession) Send(prompt string, messageID string, images []core.Imag
 		// (including a mid-turn /ps) while the turn runs. The request itself
 		// stays open until the turn completes.
 		go func() {
-			defer close(recoveryDone)
 			err := <-done
+			if srv.v2 {
+				defer releaseTurn()
+				// A supplement can join the turn until finalization claims it.
+				s.sendMu.Lock()
+				defer s.sendMu.Unlock()
+			}
 			last := s.finishTurnRequest(gen)
 			if err != nil {
 				// A turn that was ended deliberately (stall abort, /stop) makes the
@@ -1340,6 +1342,9 @@ func (s *serverSession) Send(prompt string, messageID string, images []core.Imag
 		}()
 		return nil
 	case <-s.inner.ctx.Done():
+		if srv.v2 {
+			releaseTurn()
+		}
 		return s.inner.ctx.Err()
 	}
 }
@@ -1617,12 +1622,32 @@ func (s *serverSession) forgetSession() {
 	s.inner.chatID.Store("")
 }
 
-// ensureTurnResult makes sure the engine is told the turn is over exactly once.
-// The primary signal is the stream's session.idle event; this is the safety net
-// for a turn whose idle event was missed (stream hiccup), using the fact that the
-// message request only returns once the turn has finished. It waits briefly so
-// the trailing text parts are not overtaken by the result.
+// ensureTurnResult ends a v2 turn only after the request has waited for the
+// whole logical turn. The persisted outcome also recovers a dropped SSE event.
+// For v1 this remains a fallback when the normal session.idle event was lost.
 func (s *serverSession) ensureTurnResult(gen int64) {
+	if srv := s.server(); srv != nil && srv.v2 {
+		ctx, cancel := context.WithTimeout(s.inner.ctx, streamReadyTimeout)
+		defer cancel()
+		for i := 0; i < 15; i++ {
+			if gen != s.currentTurnGen() || s.inner.resultSent.Load() || s.closing.Load() || s.abortedTurn.Load() {
+				return
+			}
+			terminal := s.resyncSession(ctx)
+			if outcome, _ := terminal["outcome"].(string); outcome != "" {
+				s.finishV2Turn(gen, outcome, terminal["error"])
+				return
+			}
+			select {
+			case <-ctx.Done():
+				s.finishV2Turn(gen, "", ctx.Err().Error())
+				return
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+		s.finishV2Turn(gen, "", nil)
+		return
+	}
 	for i := 0; i < 15; i++ {
 		if gen != s.currentTurnGen() || s.inner.resultSent.Load() {
 			return
@@ -1630,23 +1655,6 @@ func (s *serverSession) ensureTurnResult(gen int64) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	slog.Warn("opencode server session: no terminal event for a finished turn, ending it explicitly")
-	if srv := s.server(); srv != nil && srv.v2 {
-		ctx, cancel := context.WithTimeout(s.inner.ctx, streamReadyTimeout)
-		terminal := s.resyncSession(ctx)
-		cancel()
-		outcome, _ := terminal["outcome"].(string)
-		// A supplement may have joined while this request was waiting for SSE
-		// or fetching history. Only the last request can finalize this turn.
-		s.innerMu.Lock()
-		defer s.innerMu.Unlock()
-		s.turnMu.Lock()
-		last := gen == s.turnGen && s.turnRequests == 0
-		s.turnMu.Unlock()
-		if last {
-			s.finishV2TurnLocked(gen, outcome, terminal["error"])
-		}
-		return
-	}
 	s.flushFinalAnswer(gen)
 }
 
@@ -2558,6 +2566,12 @@ func (s *serverSession) interruptTurn(timeout time.Duration) error {
 	if sid := s.CurrentSessionID(); sid != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
+		if srv.v2 {
+			if retained, err := retainServer(srv.key, srv); err == nil {
+				defer releaseOpencodeServer(retained)
+			}
+			return srv.interruptV2Tree(ctx, sid, s.turnMessageFloor.Load())
+		}
 		return srv.abortSession(ctx, sid)
 	}
 	return nil

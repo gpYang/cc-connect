@@ -301,6 +301,88 @@ func TestOpenCodeV2MissingTerminal(t *testing.T) {
 	}
 }
 
+func TestOpenCodeV2BackgroundHistory(t *testing.T) {
+	var phase atomic.Int32
+	observed := make(chan int32, 16)
+	const spawn = `{"id":"spawn","type":"assistant","time":{"created":101},"content":[{"type":"tool","name":"subagent","state":{"status":"completed","metadata":{"sessionID":"ses_child","status":"running"}}}]}`
+	const firstIdle = `{"id":"initial","type":"idle","time":{"created":102},"outcome":"succeeded"}`
+	const delivered = `{"id":"older-id","type":"synthetic","time":{"created":105},"metadata":{"source":"subagent","childID":"ses_child","state":"completed"}}`
+	const finalAnswer = `{"id":"answer","type":"assistant","time":{"created":106},"content":[{"type":"text","text":"recovered final answer"}],"finish":"stop"}`
+	const finalIdle = `{"id":"final","type":"idle","time":{"created":107},"outcome":"succeeded"}`
+	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "POST /api/experimental/session/ses_parent/wait":
+			w.WriteHeader(http.StatusNoContent)
+		case "GET /api/session/active":
+			fmt.Fprint(w, `{"data":{"ses_unrelated":{"type":"running"}}}`)
+		case "GET /api/session/ses_parent/message":
+			switch r.URL.Query().Get("cursor") {
+			case "":
+				p := phase.Load()
+				latest := firstIdle
+				if p >= 1 {
+					latest = delivered + "," + latest
+				}
+				if p >= 2 {
+					latest = finalIdle + "," + finalAnswer + "," + latest
+				}
+				fmt.Fprintf(w, `{"data":[%s],"cursor":{"next":"earlier"}}`, latest)
+				observed <- p
+			case "earlier":
+				if r.URL.Query().Has("order") {
+					t.Error("cannot combine order and cursor")
+				}
+				fmt.Fprintf(w, `{"data":[%s],"cursor":{}}`, spawn)
+			default:
+				t.Errorf("unexpected cursor: %s", r.URL.RawQuery)
+			}
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer h.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s := &serverSession{
+		inner: &opencodeSession{ctx: ctx, events: make(chan core.Event, 16)},
+		srv:   &opencodeServer{baseURL: h.URL, v2: true}, sessionID: "ses_parent",
+		assistantMsgs: map[string]struct{}{}, msgTurn: map[string]int64{}, partText: map[string]int{}, seenParts: map[string]struct{}{},
+	}
+	gen := s.beginTurn()
+	s.turnInFlight.Store(true)
+	s.turnMessageFloor.Store(100)
+	done := make(chan error, 1)
+	go func() { done <- s.waitV2Background(ctx, s.srv, s.sessionID, gen) }()
+	for want := int32(0); want < 2; want++ {
+		for p := int32(-1); p < want; {
+			select {
+			case p = <-observed:
+			case err := <-done:
+				t.Fatalf("settled before phase %d: %v", want, err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+		}
+		phase.Store(want + 1)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	// No SSE arrived: the persisted parent reply must still be delivered.
+	s.ensureTurnResult(gen)
+	var text string
+	for len(s.Events()) > 0 {
+		e := <-s.Events()
+		if e.Type == core.EventText || e.Type == core.EventResult {
+			text += e.Content
+		}
+	}
+	if !strings.Contains(text, "recovered final answer") || !s.inner.resultSent.Load() {
+		t.Fatalf("missing recovered result: %q", text)
+	}
+}
+
 func TestOpenCodeV2StopBeforePromptIsQueued(t *testing.T) {
 	configuring, finishConfig := make(chan struct{}), make(chan struct{})
 	var prompts, interrupts atomic.Int32

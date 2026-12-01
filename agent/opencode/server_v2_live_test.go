@@ -26,9 +26,18 @@ func TestOpenCodeV2LiveServer(t *testing.T) {
 		t.Skip("set CC_TEST_OPENCODE_V2 to a local OpenCode v2 binary")
 	}
 	var compactions atomic.Int32
-	requests := make(chan string, 10)
+	requests := make(chan string, 32)
 	release := make(chan struct{})
 	releaseBlock := sync.OnceFunc(func() { close(release) })
+	childStarted, parentInterim := make(chan struct{}), make(chan struct{})
+	stopStarted, stopInterim, stopCanceled := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	markStopStarted := sync.OnceFunc(func() { close(stopStarted) })
+	markStopInterim := sync.OnceFunc(func() { close(stopInterim) })
+	markStopCanceled := sync.OnceFunc(func() { close(stopCanceled) })
+	childRelease := make(chan struct{})
+	markChildStarted := sync.OnceFunc(func() { close(childStarted) })
+	markParentInterim := sync.OnceFunc(func() { close(parentInterim) })
+	releaseChild := sync.OnceFunc(func() { close(childRelease) })
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if req.Method != "POST" || req.URL.Path != "/v1/chat/completions" {
 			http.NotFound(w, req)
@@ -36,6 +45,7 @@ func TestOpenCodeV2LiveServer(t *testing.T) {
 		}
 		var body struct {
 			Messages []struct {
+				Role    string
 				Content json.RawMessage
 			}
 			Tools []json.RawMessage
@@ -47,12 +57,12 @@ func TestOpenCodeV2LiveServer(t *testing.T) {
 		}
 		last := body.Messages[len(body.Messages)-1]
 		input := string(last.Content)
-		isCompaction := false
+		isChild := last.Role == "user" && strings.Contains(input, "BACKGROUND_CHILD_FIXTURE")
+		isCompaction, isStop := false, false
 		for _, msg := range body.Messages {
-			if strings.Contains(string(msg.Content), "<template>") && strings.Contains(string(msg.Content), "## Work State") {
-				isCompaction = true
-				break
-			}
+			text := string(msg.Content)
+			isCompaction = isCompaction || strings.Contains(text, "<template>") && strings.Contains(text, "## Work State")
+			isStop = isStop || text == `"SPAWN_STOP_FIXTURE"`
 		}
 		if isCompaction {
 			compactions.Add(1)
@@ -71,6 +81,20 @@ func TestOpenCodeV2LiveServer(t *testing.T) {
 			w.(http.Flusher).Flush()
 		}
 		chunk := func(text string, finish any) { chunkDelta(map[string]any{"content": text}, finish) }
+		if (input == `"SPAWN_BACKGROUND_FIXTURE"` || input == `"SPAWN_STOP_FIXTURE"`) && len(body.Tools) > 0 {
+			childPrompt := "BACKGROUND_CHILD_FIXTURE"
+			if input == `"SPAWN_STOP_FIXTURE"` {
+				childPrompt = "STOP_CHILD_FIXTURE"
+			}
+			chunkDelta(map[string]any{"tool_calls": []any{map[string]any{
+				"index": 0, "id": "call_child_fixture", "type": "function", "function": map[string]any{
+					"name": "subagent", "arguments": fmt.Sprintf(`{"agent":"general","description":%q,"prompt":%q}`, childPrompt, childPrompt),
+				},
+			}}}, nil)
+			chunkDelta(map[string]any{}, "tool_calls")
+			io.WriteString(w, "data: [DONE]\n\n")
+			return
+		}
 		answer := "ordinary-reply"
 		switch {
 		case isCompaction:
@@ -115,6 +139,32 @@ func TestOpenCodeV2LiveServer(t *testing.T) {
 			chunk("abort-partial", nil)
 			<-req.Context().Done()
 			return
+		case strings.Contains(input, "<background-result") && strings.Contains(input, "fixture-child-result") && len(body.Tools) > 0:
+			answer = "parent-final-after-child"
+		case isStop && last.Role == "user" && strings.Contains(input, "<background-result") && len(body.Tools) > 0:
+			<-req.Context().Done()
+			return
+		case last.Role == "user" && strings.Contains(input, "STOP_CHILD_FIXTURE") && len(body.Tools) > 0:
+			chunk("stoppable-child", nil)
+			markStopStarted()
+			<-req.Context().Done()
+			markStopCanceled()
+			return
+		case isChild && len(body.Tools) > 0:
+			markChildStarted()
+			select {
+			case <-childRelease:
+			case <-req.Context().Done():
+				return
+			}
+			answer = "fixture-child-result"
+		case last.Role == "tool" && strings.Contains(input, "background") && len(body.Tools) > 0:
+			answer = "parent-intermediate"
+			if isStop {
+				defer markStopInterim()
+			} else {
+				defer markParentInterim()
+			}
 		}
 		if input == `"FIRST"` && len(body.Tools) > 0 {
 			chunkDelta(map[string]any{"reasoning_content": "reasoning fixture longer than the answer"}, nil)
@@ -125,6 +175,7 @@ func TestOpenCodeV2LiveServer(t *testing.T) {
 	}))
 	defer mock.Close()
 	defer releaseBlock()
+	defer releaseChild()
 
 	home, work := t.TempDir(), t.TempDir()
 	config := map[string]any{
@@ -241,5 +292,52 @@ func TestOpenCodeV2LiveServer(t *testing.T) {
 			t.Fatal("no terminal event after external interruption")
 		}
 		break
+	}
+
+	childParent := newSession("")
+	send(childParent, "SPAWN_BACKGROUND_FIXTURE")
+	select {
+	case <-childStarted:
+	case <-ctx.Done():
+		t.Fatal("no background child model request")
+	}
+	select {
+	case <-parentInterim:
+	case <-ctx.Done():
+		t.Fatal("no parent model response before the child completed")
+	}
+	// The real server reports the parent's first execution as finished while
+	// the child is still blocked. That is not the end of the bridge turn.
+	if err := childParent.server().waitV2Turn(ctx, childParent.CurrentSessionID()); err != nil {
+		t.Fatal(err)
+	}
+	releaseChild()
+	waitAnswer(childParent, "parent-final-after-child")
+
+	stopped := newSession("")
+	send(stopped, "SPAWN_STOP_FIXTURE")
+	for _, started := range []<-chan struct{}{stopStarted, stopInterim} {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal("stop fixture did not reach the background wait")
+		}
+	}
+	srv, stoppedID := stopped.server(), stopped.CurrentSessionID()
+	if err := srv.waitV2Turn(ctx, stoppedID); err != nil {
+		t.Fatal(err)
+	}
+	if err := stopped.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-stopCanceled:
+	case <-ctx.Done():
+		t.Fatal("closing the parent did not cancel its child")
+	}
+	stopCtx, stopCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer stopCancel()
+	if err := srv.waitV2Turn(stopCtx, stoppedID); err != nil {
+		t.Fatalf("parent continued executing after /stop: %v", err)
 	}
 }

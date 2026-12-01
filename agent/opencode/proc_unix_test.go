@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -21,14 +23,16 @@ import (
 // asserts that it is gone once the server is stopped.
 func TestStopOpencodeServerKillsTheWholeProcessTree(t *testing.T) {
 	dir := t.TempDir()
+	legacy := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(legacy.Close)
 	pidFile := filepath.Join(dir, "grandchild.pid")
 	script := filepath.Join(dir, "opencode")
 	body := fmt.Sprintf(`#!/bin/sh
 sleep 300 &
 echo "$!" > %q
-echo "listening on http://127.0.0.1:54321"
+echo "listening on %s"
 while :; do sleep 1; done
-`, pidFile)
+`, pidFile, legacy.URL)
 	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
 		t.Fatalf("write fake server: %v", err)
 	}

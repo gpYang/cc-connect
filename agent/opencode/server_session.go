@@ -16,7 +16,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"os/exec"
 	"regexp"
 	"sort"
@@ -109,6 +108,7 @@ type opencodeServer struct {
 	baseURL  string
 	password string
 	key      string
+	v2       bool // Negotiated before the server is shared.
 
 	mu        sync.Mutex
 	cmd       *exec.Cmd
@@ -403,11 +403,11 @@ func startOpencodeServer(ctx context.Context, cfg opencodeServeConfig) (*opencod
 	cmd := exec.Command(cfg.cmd, args...) //nolint:gosec // cmd comes from configured agent options, same as the run transport
 	prepareCmdForKill(cmd)
 	cmd.Dir = cfg.workDir
-	env := os.Environ()
+	env := cmd.Environ()
 	if len(cfg.extraEnv) > 0 {
 		env = core.MergeEnv(env, cfg.extraEnv)
 	}
-	env = core.MergeEnv(env, []string{"OPENCODE_SERVER_PASSWORD=" + password})
+	env = core.MergeEnv(env, []string{"OPENCODE_SERVER_PASSWORD=" + password, "OPENCODE_PASSWORD=" + password})
 	cmd.Env = env
 
 	stdout, err := cmd.StdoutPipe()
@@ -436,6 +436,11 @@ func startOpencodeServer(ctx context.Context, cfg opencodeServeConfig) (*opencod
 		idleTTL:  serverIdleTTLOrDefault(cfg.serverIdleTTL),
 		logTail:  tail,
 		waitDone: make(chan struct{}),
+	}
+	if err := srv.detectV2(ctx); err != nil {
+		_ = forceKillCmd(cmd)
+		_ = cmd.Wait()
+		return nil, fmt.Errorf("opencode server: detect API: %w", err)
 	}
 	// Reap the process and drop it from the registry as soon as it exits, so a
 	// later Send starts a fresh server instead of talking to a dead port.
@@ -627,6 +632,9 @@ func (srv *opencodeServer) diagnostics() string {
 // `{"_tag":"BadRequest"}`. Each message carries the model instead, which is the
 // value that actually governs the turn.
 func (srv *opencodeServer) createSession(ctx context.Context, directory, agentName, mode string) (string, error) {
+	if srv.v2 {
+		return srv.createV2Session(ctx, directory, agentName, mode)
+	}
 	body := map[string]any{}
 	if agentName != "" {
 		body["agent"] = agentName
@@ -722,6 +730,9 @@ func (srv *opencodeServer) lastAssistantModel(ctx context.Context, sessionID, di
 }
 
 func (srv *opencodeServer) abortSession(ctx context.Context, sessionID string) error {
+	if srv.v2 {
+		return srv.do(ctx, http.MethodPost, v2SessionPath(sessionID)+"/interrupt?resume=false", nil, nil)
+	}
 	return srv.do(ctx, http.MethodPost, "/session/"+url.PathEscape(sessionID)+"/abort", map[string]any{}, nil)
 }
 
@@ -733,6 +744,9 @@ func (srv *opencodeServer) abortSession(ctx context.Context, sessionID string) e
 // ruleset never applied there — and without it every external-directory access
 // asks for an approval that no bridge user can give, hanging the turn forever.
 func (srv *opencodeServer) updateSessionPermissions(ctx context.Context, sessionID string, directory string, ruleset []map[string]any) error {
+	if srv.v2 {
+		return srv.do(ctx, http.MethodPatch, v2SessionPath(sessionID), map[string]any{"permissions": v2Permissions(ruleset)}, nil)
+	}
 	path := "/session/" + url.PathEscape(sessionID)
 	if directory != "" {
 		path += "?directory=" + url.QueryEscape(directory)
@@ -742,7 +756,11 @@ func (srv *opencodeServer) updateSessionPermissions(ctx context.Context, session
 
 // replyPermission answers a pending permission request. reply is one of
 // "once", "always" or "reject" — the same vocabulary OpenCode's TUI uses.
-func (srv *opencodeServer) replyPermission(ctx context.Context, requestID, reply string) error {
+func (srv *opencodeServer) replyPermission(ctx context.Context, sessionID, requestID, reply string) error {
+	if srv.v2 {
+		path := v2SessionPath(sessionID) + "/permission/" + url.PathEscape(requestID) + "/reply"
+		return srv.do(ctx, http.MethodPost, path, map[string]any{"decision": reply}, nil)
+	}
 	body := map[string]any{"reply": reply}
 	return srv.do(ctx, http.MethodPost, "/permission/"+url.PathEscape(requestID)+"/reply", body, nil)
 }
@@ -786,6 +804,9 @@ func (srv *opencodeServer) listMessages(ctx context.Context, sessionID, director
 // with the newest `limit` messages in chronological order, and with every message
 // when limit is 0.
 func (srv *opencodeServer) listMessagesLimited(ctx context.Context, sessionID, directory string, limit int) ([]map[string]any, error) {
+	if srv.v2 {
+		return srv.listV2Messages(ctx, sessionID, limit)
+	}
 	query := url.Values{}
 	if directory != "" {
 		query.Set("directory", directory)
@@ -829,7 +850,11 @@ func yoloPermissionRuleset() []map[string]any {
 
 // events opens the server's event stream (SSE).
 func (srv *opencodeServer) events(ctx context.Context) (io.ReadCloser, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.baseURL+"/event", nil)
+	path := "/event"
+	if srv.v2 {
+		path = "/api/event"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.baseURL+path, nil)
 	if err != nil {
 		return nil, fmt.Errorf("opencode server: build event request: %w", err)
 	}
@@ -947,8 +972,13 @@ const (
 // step-start / step-finish) — the server's `message.part.updated` payloads use
 // exactly that shape, so only the envelope and the transport differ.
 type serverSession struct {
-	inner    *opencodeSession
-	serveCfg opencodeServeConfig
+	v2ToolNames       sync.Map // v2 assistant message + call ID to tool name
+	v2PermissionsSeen sync.Map // v2 permission IDs already delivered or answered
+	v2Children        sync.Map // known background sessions belonging to this turn
+	v2SubmitMu        sync.Mutex
+	closing           atomic.Bool
+	inner             *opencodeSession
+	serveCfg          opencodeServeConfig
 
 	srvMu sync.Mutex
 	srv   *opencodeServer
@@ -1043,6 +1073,11 @@ type serverSession struct {
 	// (the channel itself is closed by the inner session).
 	eventMu      sync.Mutex
 	eventsClosed bool
+
+	// innerMu serializes event dispatch and the terminal flush, which can run
+	// concurrently when the message request finishes. Lock
+	// order: innerMu, then eventMu.
+	innerMu sync.Mutex
 }
 
 // newServerSession builds a session for the workspace. The server process is
@@ -1091,7 +1126,7 @@ func newServerSessionOn(ctx context.Context, srv *opencodeServer, serveCfg openc
 }
 
 func (s *serverSession) Send(prompt string, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
-	if !s.inner.alive.Load() {
+	if !s.inner.alive.Load() || s.closing.Load() {
 		return errors.New("session is closed")
 	}
 
@@ -1164,6 +1199,7 @@ func (s *serverSession) Send(prompt string, messageID string, images []core.Imag
 	// turn's generation: the answer, its result and its stall budget belong to the
 	// turn, not to the individual request. Without that distinction a request that
 	// returns early (or a stale one) would end the turn that is running now.
+	s.innerMu.Lock()
 	newTurn := !s.turnInFlight.Load()
 	var gen int64
 	if newTurn {
@@ -1173,38 +1209,54 @@ func (s *serverSession) Send(prompt string, messageID string, images []core.Imag
 		// for a supplement that merely joins the turn: the messages the turn
 		// already produced still belong to it.
 		s.turnMessageFloor.Store(time.Now().UnixMilli())
+		s.v2ToolNames.Clear()
+		s.v2PermissionsSeen.Clear()
+		s.v2Children.Clear()
 	} else {
 		gen = s.joinTurn()
 	}
 
-	// A new prompt starts (or supplements) a turn: allow exactly one EventResult
-	// for it, matching the run transport.
-	s.inner.resultSent.Store(false)
-	s.inner.expectingContinue.Store(false)
-	s.turnInFlight.Store(true)
-	// Each turn gets its own budget for one stream-loss report, so an outage that
-	// happened while the session was idle cannot swallow the report for a turn.
-	s.streamLossReported.Store(false)
-	s.finalStep = atomic.Value{}
-	// Per-turn stall bookkeeping: a timestamp from the previous turn would make
-	// the watchdog abort this one immediately.
-	s.lastSessionEvent.Store(0)
-	s.turnStartedAt.Store(time.Now().UnixNano())
-	s.stallReported.Store(false)
-	s.abortedTurn.Store(false)
+	// V2 supplements are separately enqueued; they must not clear the current
+	// execution state or allow a second terminal event.
+	if newTurn || !srv.v2 {
+		// A new prompt starts (or supplements) a turn: allow exactly one EventResult
+		// for it, matching the run transport.
+		s.inner.resultSent.Store(false)
+		s.inner.expectingContinue.Store(false)
+		s.turnInFlight.Store(true)
+		// Each turn gets its own budget for one stream-loss report, so an outage that
+		// happened while the session was idle cannot swallow the report for a turn.
+		s.streamLossReported.Store(false)
+		// Store, not reassign: the SSE goroutine may Store a step concurrently. A
+		// typed nil reads back as "no final step" (see the flush).
+		s.finalStep.Store(map[string]any(nil))
+		// Per-turn stall bookkeeping: a timestamp from the previous turn would make
+		// the watchdog abort this one immediately.
+		s.lastSessionEvent.Store(0)
+		s.turnStartedAt.Store(time.Now().UnixNano())
+		s.stallReported.Store(false)
+		s.abortedTurn.Store(false)
+	}
+
+	s.innerMu.Unlock()
 
 	done := make(chan error, 1)
 	handedOff = true
 	go func() {
-		// The turn owns the server reference until the request returns, which is
-		// when the server-side turn is over. Releasing it here (rather than at
-		// session close) is what keeps an idle conversation from holding a process.
-		defer releaseTurn()
+		// V1 has a blocking request; v2 releases after the caller reconciles
+		// the logical outcome with persisted history.
+		if !srv.v2 {
+			defer releaseTurn()
+		}
 		// The request blocks until the turn completes (the server answers with
 		// the final assistant message). Events arrive over the SSE stream in
 		// parallel; a supplement posted mid-turn additionally extends the turn
 		// that is already running.
 		if compact {
+			if srv.v2 {
+				done <- s.compactV2Turn(s.inner.ctx, srv, sessionID)
+				return
+			}
 			model := parseProviderScopedModel(s.model)
 			if model == nil {
 				model = srv.lastAssistantModel(s.inner.ctx, sessionID, s.workDir)
@@ -1212,7 +1264,16 @@ func (s *serverSession) Send(prompt string, messageID string, images []core.Imag
 			done <- srv.summarizeSession(s.inner.ctx, sessionID, model)
 			return
 		}
-		err := srv.sendMessage(s.inner.ctx, sessionID, parts, s.agentName, s.model)
+		send := func(sid string) error {
+			if srv.v2 {
+				if err := srv.sendV2Message(s.inner.ctx, sid, parts, s.agentName, s.model, s.submitV2Turn); err != nil {
+					return err
+				}
+				return s.waitV2Background(s.inner.ctx, srv, sid, gen)
+			}
+			return srv.sendMessage(s.inner.ctx, sid, parts, s.agentName, s.model)
+		}
+		err := send(sessionID)
 		if isSessionMissing(err) {
 			slog.Warn("opencode server session: stored session no longer exists, starting a fresh one",
 				"session_id", sessionID)
@@ -1222,18 +1283,27 @@ func (s *serverSession) Send(prompt string, messageID string, images []core.Imag
 				done <- cerr
 				return
 			}
-			err = srv.sendMessage(s.inner.ctx, fresh, parts, s.agentName, s.model)
+			err = send(fresh)
 		}
 		done <- err
 	}()
 
 	select {
 	case err := <-done:
+		if srv.v2 {
+			defer releaseTurn()
+		}
+		if srv.v2 && err != nil && (s.closing.Load() || s.abortedTurn.Load()) {
+			s.finishTurnRequest(gen)
+			return nil
+		}
 		// The server answers the message request only once the turn is over, so a
 		// successful return means this request is done. Only the last request of
 		// the turn may end it.
 		if s.finishTurnRequest(gen) {
-			s.turnInFlight.Store(false)
+			if !srv.v2 || err != nil {
+				s.turnInFlight.Store(false)
+			}
 			if err == nil {
 				s.ensureTurnResult(gen)
 			}
@@ -1253,11 +1323,17 @@ func (s *serverSession) Send(prompt string, messageID string, images []core.Imag
 		// stays open until the turn completes.
 		go func() {
 			err := <-done
+			if srv.v2 {
+				defer releaseTurn()
+				// A supplement can join the turn until finalization claims it.
+				s.sendMu.Lock()
+				defer s.sendMu.Unlock()
+			}
 			last := s.finishTurnRequest(gen)
 			if err != nil {
 				// A turn that was ended deliberately (stall abort, /stop) makes the
 				// request fail afterwards; an error event then would only confuse.
-				if s.inner.resultSent.Load() {
+				if s.inner.resultSent.Load() || s.closing.Load() || (srv.v2 && s.abortedTurn.Load()) || gen != s.currentTurnGen() {
 					slog.Debug("opencode server session: message request failed after the turn ended",
 						"error", err)
 					return
@@ -1273,11 +1349,16 @@ func (s *serverSession) Send(prompt string, messageID string, images []core.Imag
 				// request must not end the turn the sibling is still running.
 				return
 			}
-			s.turnInFlight.Store(false)
+			if !srv.v2 {
+				s.turnInFlight.Store(false)
+			}
 			s.ensureTurnResult(gen)
 		}()
 		return nil
 	case <-s.inner.ctx.Done():
+		if srv.v2 {
+			releaseTurn()
+		}
 		return s.inner.ctx.Err()
 	}
 }
@@ -1481,14 +1562,18 @@ func (s *serverSession) waitStreamReady(ctx context.Context, d time.Duration) {
 // step-finish, which this transport deliberately defers (compaction emits the
 // same reason), so the flush happens here — once the session really is idle.
 func (s *serverSession) flushFinalAnswer(gen int64) {
-	if gen != s.currentTurnGen() {
+	s.innerMu.Lock()
+	defer s.innerMu.Unlock()
+	s.flushFinalAnswerLocked(gen)
+}
+
+func (s *serverSession) flushFinalAnswerLocked(gen int64) {
+	if gen != s.currentTurnGen() || s.inner.resultSent.Load() {
 		// A stale request (the safety net of a previous turn) must not end the
-		// turn that is running now.
+		// turn that is running now, and a delivered result is not repeated.
 		return
 	}
-	if s.inner.resultSent.Load() {
-		return
-	}
+	s.turnInFlight.Store(false)
 
 	// The inner session writes straight to the event channel here, so the flush
 	// must not overlap Close (which sets eventsClosed under the same lock before
@@ -1537,7 +1622,7 @@ const sessionMissingMarker = "Session not found"
 // server transport must do the same, otherwise every later message in that
 // conversation fails with 404.
 func isSessionMissing(err error) bool {
-	return err != nil && strings.Contains(err.Error(), sessionMissingMarker)
+	return err != nil && (strings.Contains(err.Error(), sessionMissingMarker) || strings.Contains(err.Error(), "SessionNotFoundError"))
 }
 
 // forgetSession drops the cached agent session id so the next send creates a
@@ -1551,19 +1636,39 @@ func (s *serverSession) forgetSession() {
 	s.inner.chatID.Store("")
 }
 
-// ensureTurnResult makes sure the engine is told the turn is over exactly once.
-// The primary signal is the stream's session.idle event; this is the safety net
-// for a turn whose idle event was missed (stream hiccup), using the fact that the
-// message request only returns once the turn has finished. It waits briefly so
-// the trailing text parts are not overtaken by the result.
+// ensureTurnResult ends a v2 turn only after the request has waited for the
+// whole logical turn. The persisted outcome also recovers a dropped SSE event.
+// For v1 this remains a fallback when the normal session.idle event was lost.
 func (s *serverSession) ensureTurnResult(gen int64) {
+	if srv := s.server(); srv != nil && srv.v2 {
+		ctx, cancel := context.WithTimeout(s.inner.ctx, streamReadyTimeout)
+		defer cancel()
+		for i := 0; i < 15; i++ {
+			if gen != s.currentTurnGen() || s.inner.resultSent.Load() || s.closing.Load() || s.abortedTurn.Load() {
+				return
+			}
+			terminal := s.resyncSession(ctx)
+			if outcome, _ := terminal["outcome"].(string); outcome != "" {
+				s.finishV2Turn(gen, outcome, terminal["error"])
+				return
+			}
+			select {
+			case <-ctx.Done():
+				s.finishV2Turn(gen, "", ctx.Err().Error())
+				return
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+		s.finishV2Turn(gen, "", nil)
+		return
+	}
 	for i := 0; i < 15; i++ {
 		if gen != s.currentTurnGen() || s.inner.resultSent.Load() {
 			return
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	slog.Warn("opencode server session: no idle event for a finished turn, ending it explicitly")
+	slog.Warn("opencode server session: no terminal event for a finished turn, ending it explicitly")
 	s.flushFinalAnswer(gen)
 }
 
@@ -1697,7 +1802,16 @@ func (s *serverSession) readEventStream(ctx context.Context) {
 		// The stream carries no history, so anything announced before this
 		// connection was opened is unknown to us; rebuild the session state
 		// (role map and, mid-turn, the parts of the running turn).
-		s.resyncSession(ctx)
+		resyncCtx, cancel := context.WithTimeout(ctx, streamReadyTimeout)
+		s.resyncSession(resyncCtx)
+		cancel()
+		if srv := s.liveServer(); srv != nil && srv.v2 && s.turnInFlight.Load() {
+			if sid := s.CurrentSessionID(); sid != "" {
+				permissionCtx, cancel := context.WithTimeout(ctx, streamReadyTimeout)
+				s.resyncV2Permissions(permissionCtx, srv, sid)
+				cancel()
+			}
+		}
 		s.markStreamOpen()
 
 		scanner := bufio.NewScanner(body)
@@ -1768,10 +1882,17 @@ func (s *serverSession) reportStreamFailure(err error) {
 func (s *serverSession) handleServerEvent(payload []byte) {
 	var evt struct {
 		Type       string         `json:"type"`
+		Created    float64        `json:"created"`
 		Properties map[string]any `json:"properties"`
+		Data       map[string]any `json:"data"`
 	}
 	if err := json.Unmarshal(payload, &evt); err != nil {
 		slog.Debug("opencode server session: non-JSON event", "payload", truncate(string(payload), 200))
+		return
+	}
+
+	if evt.Data != nil {
+		s.handleV2Event(evt.Type, evt.Data, evt.Created)
 		return
 	}
 
@@ -1827,12 +1948,10 @@ func (s *serverSession) handleServerEvent(payload []byte) {
 		slog.Debug("opencode server session: part delta",
 			"field", evt.Properties["field"], "delta_len", len(fmt.Sprint(evt.Properties["delta"])))
 	case "session.idle":
-		s.turnInFlight.Store(false)
 		s.flushFinalAnswer(s.currentTurnGen())
 	case "session.status":
 		if status, ok := evt.Properties["status"].(map[string]any); ok {
 			if kind, _ := status["type"].(string); kind == "idle" {
-				s.turnInFlight.Store(false)
 				s.flushFinalAnswer(s.currentTurnGen())
 			}
 		}
@@ -1845,7 +1964,9 @@ func (s *serverSession) handleServerEvent(payload []byte) {
 			return
 		}
 		s.turnInFlight.Store(false)
-		s.inner.handleError(map[string]any{"error": evt.Properties["error"]})
+		s.innerMu.Lock()
+		s.innerSend(func() { s.inner.handleError(map[string]any{"error": evt.Properties["error"]}) })
+		s.innerMu.Unlock()
 	case "permission.asked":
 		s.handlePermissionAsked(evt.Properties)
 	}
@@ -1875,7 +1996,7 @@ func (s *serverSession) handlePermissionAsked(props map[string]any) {
 				"request", requestID, "permission", permission)
 			return
 		}
-		if err := srv.replyPermission(s.inner.ctx, requestID, "always"); err != nil {
+		if err := srv.replyPermission(s.inner.ctx, s.CurrentSessionID(), requestID, "always"); err != nil {
 			slog.Error("opencode server session: auto-approve failed; the turn will wait for an approval",
 				"request", requestID, "permission", permission, "patterns", patterns, "error", err)
 			return
@@ -1913,6 +2034,12 @@ func stringList(raw any) []string {
 
 // dispatchPart converts one OpenCode part into engine events.
 func (s *serverSession) dispatchPart(part map[string]any) {
+	s.innerMu.Lock()
+	defer s.innerMu.Unlock()
+	s.dispatchPartLocked(part)
+}
+
+func (s *serverSession) dispatchPartLocked(part map[string]any) {
 	partType, _ := part["type"].(string)
 	s.markPartSeen(part)
 
@@ -1924,12 +2051,12 @@ func (s *serverSession) dispatchPart(part map[string]any) {
 			return
 		}
 		s.recordTextPart(part)
-		s.inner.handleText(map[string]any{"part": part})
+		s.innerSend(func() { s.inner.handleText(map[string]any{"part": part}) })
 	case "reasoning":
 		s.recordTextPart(part)
-		s.inner.handleReasoning(map[string]any{"part": part})
+		s.innerSend(func() { s.inner.handleReasoning(map[string]any{"part": part}) })
 	case "step-start":
-		s.inner.handleStepStart(map[string]any{"part": part})
+		s.innerSend(func() { s.inner.handleStepStart(map[string]any{"part": part}) })
 	case "step-finish":
 		reason, _ := part["reason"].(string)
 		if reason == "stop" {
@@ -1945,10 +2072,23 @@ func (s *serverSession) dispatchPart(part map[string]any) {
 		// Intermediate step: flush its narration as progress, exactly like the run
 		// transport does. Buffered step text is only delivered by this call, so
 		// skipping it would lose the answer entirely.
-		s.inner.handleStepFinish(map[string]any{"part": part})
+		s.innerSend(func() { s.inner.handleStepFinish(map[string]any{"part": part}) })
 	case "tool":
 		s.dispatchToolPart(part)
 	}
+}
+
+// innerSend runs an inner handler that sends straight to the event channel,
+// unless Close has already closed it: the SSE goroutine can outlive Close's
+// wait for it, and a send on the closed channel would panic. The caller holds
+// innerMu (lock order innerMu, then eventMu).
+func (s *serverSession) innerSend(handle func()) {
+	s.eventMu.Lock()
+	defer s.eventMu.Unlock()
+	if s.eventsClosed {
+		return
+	}
+	handle()
 }
 
 // markPartSeen records that a part reached the engine, so a replay after a stream
@@ -1996,6 +2136,12 @@ func partWithText(part map[string]any, text string) map[string]any {
 // gap swallowed is emitted; everything else is emitted only when it never reached
 // the engine (a repeated tool result would otherwise show up twice).
 func (s *serverSession) replayPart(part map[string]any) {
+	s.innerMu.Lock()
+	defer s.innerMu.Unlock()
+	s.replayPartLocked(part)
+}
+
+func (s *serverSession) replayPartLocked(part map[string]any) {
 	partType, _ := part["type"].(string)
 	partID, _ := part["id"].(string)
 
@@ -2023,14 +2169,14 @@ func (s *serverSession) replayPart(part map[string]any) {
 		}
 		if delivered > 0 {
 			// The part grew after the gap: emit only what the stream did not.
-			s.dispatchPart(partWithText(part, text[delivered:]))
+			s.dispatchPartLocked(partWithText(part, text[delivered:]))
 			return
 		}
-		s.dispatchPart(part)
+		s.dispatchPartLocked(part)
 	case "step-finish":
 		// Re-storing the final step is what lets the flushed result carry the
 		// answer's token totals; it emits no event of its own.
-		s.dispatchPart(part)
+		s.dispatchPartLocked(part)
 	default:
 		if partID == "" {
 			return
@@ -2041,7 +2187,7 @@ func (s *serverSession) replayPart(part map[string]any) {
 		if seen {
 			return
 		}
-		s.dispatchPart(part)
+		s.dispatchPartLocked(part)
 	}
 }
 
@@ -2058,29 +2204,33 @@ func (s *serverSession) replayPart(part map[string]any) {
 // Only the messages the running turn created are replayed (see
 // messageBelongsToRunningTurn): a resumed conversation's history arrives in the
 // same list and must not be mistaken for the turn's own work.
-func (s *serverSession) resyncSession(ctx context.Context) {
+func (s *serverSession) resyncSession(ctx context.Context) map[string]any {
 	sessionID := s.CurrentSessionID()
 	if sessionID == "" {
-		return
+		return nil
 	}
 	srv := s.server()
 	if srv == nil {
-		return
+		return nil
 	}
+	gen := s.currentTurnGen()
 	msgs, err := srv.listMessages(ctx, sessionID, s.workDir)
 	if err != nil {
 		slog.Debug("opencode server session: message resync failed", "session", sessionID, "error", err)
-		return
+		return nil
 	}
 
 	// Only the turn that is running now may be replayed: an already delivered
 	// answer must not be re-emitted into a newer turn.
-	gen := s.currentTurnGen()
+	if gen != s.currentTurnGen() || sessionID != s.CurrentSessionID() {
+		return nil
+	}
 	replaying := s.turnInFlight.Load() && !s.inner.resultSent.Load()
 
 	assistant, user := 0, 0
 	s.msgMu.Lock()
 	var replay []any
+	var terminal map[string]any
 	for _, m := range msgs {
 		info, _ := m["info"].(map[string]any)
 		if info == nil {
@@ -2113,6 +2263,10 @@ func (s *serverSession) resyncSession(ctx context.Context) {
 					replay = append(replay, parts...)
 				}
 			}
+		case "idle":
+			if replaying && s.messageBelongsToRunningTurn(info) {
+				terminal = info
+			}
 		case "user":
 			s.userMsgs[id] = struct{}{}
 			user++
@@ -2122,7 +2276,13 @@ func (s *serverSession) resyncSession(ctx context.Context) {
 
 	for _, raw := range replay {
 		if part, ok := raw.(map[string]any); ok {
-			s.replayPart(part)
+			s.innerMu.Lock()
+			if gen != s.currentTurnGen() || s.inner.resultSent.Load() {
+				s.innerMu.Unlock()
+				break
+			}
+			s.replayPartLocked(part)
+			s.innerMu.Unlock()
 		}
 	}
 	// The counters describe the fetched page, not the whole conversation: the
@@ -2131,6 +2291,7 @@ func (s *serverSession) resyncSession(ctx context.Context) {
 	slog.Debug("opencode server session: session resynced",
 		"session", sessionID, "limit", resyncMessageTail, "messages", len(msgs),
 		"assistant", assistant, "user", user, "replayed", len(replay))
+	return terminal
 }
 
 // messageBelongsToRunningTurn reports whether an assistant message was created by
@@ -2302,12 +2463,8 @@ func (s *serverSession) abortStalledTurn(idle time.Duration) {
 		"session", sessionID, "idle", idle.Round(time.Second), "timeout", s.stallTimeout)
 
 	s.abortedTurn.Store(true)
-	if srv := s.server(); srv != nil && sessionID != "" && !srv.isExited() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		if err := srv.abortSession(ctx, sessionID); err != nil {
-			slog.Warn("opencode server session: abort of the stalled turn failed", "session", sessionID, "error", err)
-		}
-		cancel()
+	if err := s.interruptTurn(10 * time.Second); err != nil {
+		slog.Warn("opencode server session: abort of the stalled turn failed", "session", sessionID, "error", err)
 	}
 
 	s.inner.expectingContinue.Store(false)
@@ -2380,7 +2537,7 @@ func (s *serverSession) RespondPermission(requestID string, result core.Permissi
 		// longer be answered, and the model has already been told the turn ended.
 		return fmt.Errorf("opencode server session: no live server to answer permission %s", requestID)
 	}
-	if err := srv.replyPermission(s.inner.ctx, requestID, reply); err != nil {
+	if err := srv.replyPermission(s.inner.ctx, s.CurrentSessionID(), requestID, reply); err != nil {
 		return fmt.Errorf("opencode server session: reply to permission %s: %w", requestID, err)
 	}
 	return nil
@@ -2411,16 +2568,35 @@ func (s *serverSession) Close() error {
 	return err
 }
 
+func (s *serverSession) interruptTurn(timeout time.Duration) error {
+	srv := s.liveServer()
+	if srv == nil {
+		return nil
+	}
+	if srv.v2 {
+		s.v2SubmitMu.Lock()
+		defer s.v2SubmitMu.Unlock()
+	}
+	if sid := s.CurrentSessionID(); sid != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		if srv.v2 {
+			if retained, err := retainServer(srv.key, srv); err == nil {
+				defer releaseOpencodeServer(retained)
+			}
+			return srv.interruptV2Tree(ctx, sid, s.turnMessageFloor.Load())
+		}
+		return srv.abortSession(ctx, sid)
+	}
+	return nil
+}
+
 func (s *serverSession) close() error {
+	s.closing.Store(true)
 	if s.turnInFlight.Load() {
 		s.abortedTurn.Store(true)
-		sessionID := s.CurrentSessionID()
-		if srv := s.server(); sessionID != "" && srv != nil && !srv.isExited() {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			if err := srv.abortSession(ctx, sessionID); err != nil {
-				slog.Warn("opencode server session: abort on close failed", "error", err)
-			}
-			cancel()
+		if err := s.interruptTurn(5 * time.Second); err != nil {
+			slog.Warn("opencode server session: abort on close failed", "error", err)
 		}
 	}
 
@@ -2446,6 +2622,11 @@ waitLoop:
 			break waitLoop
 		}
 	}
+
+	// Release any sender parked on a full buffer while holding eventMu (they
+	// select on the inner context), or the lock below could wait forever once
+	// the engine has stopped reading.
+	s.inner.cancel()
 
 	// Stop accepting further events, then let the inner session close the
 	// channel. Senders outside the SSE goroutine (Send error reporting) are
